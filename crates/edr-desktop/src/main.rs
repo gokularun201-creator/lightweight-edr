@@ -30,6 +30,16 @@ fn resolve_project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn resolve_data_dir(fallback_root: &PathBuf) -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("LightweightEDR");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    fallback_root.clone()
+}
+
 fn spawn_edr_backend(root: PathBuf) -> String {
     let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
 
@@ -37,9 +47,9 @@ fn spawn_edr_backend(root: PathBuf) -> String {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async move {
             let rules_dir = root.join("rules");
-            let db_path = root.join("edr.db");
-            let quarantine_dir = root.join("quarantine");
-            let replay_path = root.join("fixtures").join("attack_replay.jsonl");
+            let data_dir = resolve_data_dir(&root);
+            let db_path = data_dir.join("edr.db");
+            let quarantine_dir = data_dir.join("quarantine");
 
             let storage = Arc::new(Storage::open(&db_path).expect("open sqlite"));
             let engine = Arc::new(Mutex::new(
@@ -70,6 +80,7 @@ fn spawn_edr_backend(root: PathBuf) -> String {
                 tree: Arc::clone(&tree),
                 engine: Arc::clone(&engine),
                 dispatcher: Arc::clone(&dispatcher),
+                sensor: Arc::clone(&sensor),
                 sensor_stats: Arc::clone(&sensor_stats),
             };
 
@@ -92,16 +103,6 @@ fn spawn_edr_backend(root: PathBuf) -> String {
                 }
             });
 
-            if replay_path.is_file() {
-                if let Ok(raw) = std::fs::read_to_string(&replay_path) {
-                    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-                        if let Ok(ev) = serde_json::from_str::<Event>(line) {
-                            let _ = tx.send(ev).await;
-                        }
-                    }
-                }
-            }
-
             let p_storage = Arc::clone(&storage);
             let p_tree = Arc::clone(&tree);
             let p_engine = Arc::clone(&engine);
@@ -123,9 +124,12 @@ fn spawn_edr_backend(root: PathBuf) -> String {
                 }
             });
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind loopback");
+            let listener = match tokio::net::TcpListener::bind("127.0.0.1:8080").await {
+                Ok(l) => l,
+                Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback"),
+            };
             let port = listener.local_addr().expect("local addr").port();
             let _ = port_tx.send(port);
 

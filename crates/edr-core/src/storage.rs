@@ -157,6 +157,16 @@ impl Storage {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM context_events", [], |r| r.get(0))?;
         Ok(count as u64)
     }
+
+    pub fn clear_all(&self) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM alerts;
+             DELETE FROM responses;
+             DELETE FROM context_events;",
+        )?;
+        Ok(())
+    }
 }
 
 /// Computes SHA-256 hex digest of a file on disk for forensic evidence bundles.

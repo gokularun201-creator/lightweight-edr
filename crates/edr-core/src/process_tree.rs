@@ -170,4 +170,10 @@ impl ProcessTree {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.active_by_pid.clear();
+        self.insertion_order.clear();
+    }
 }

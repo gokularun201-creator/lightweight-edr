@@ -141,6 +141,7 @@ pub struct SensorStats {
 pub trait Sensor: Send + Sync {
     async fn run(&self, tx: mpsc::Sender<Event>, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()>;
     fn stats(&self) -> SensorStats;
+    fn reset_stats(&self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -95,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
         tree: Arc::clone(&tree),
         engine: Arc::clone(&engine),
         dispatcher: Arc::clone(&dispatcher),
+        sensor: Arc::clone(&sensor),
         sensor_stats: Arc::clone(&sensor_stats),
     };
 

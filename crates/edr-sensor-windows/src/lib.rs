@@ -60,6 +60,11 @@ impl Sensor for WindowsEtwSensor {
             active: self.active.load(Ordering::Relaxed),
         }
     }
+
+    fn reset_stats(&self) {
+        self.captured.store(0, Ordering::Relaxed);
+        self.dropped.store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -237,6 +242,7 @@ mod platform {
             })
             .build();
 
+        let tx_fallback = tx.clone();
         let tx_reg = tx;
         let cap_reg = Arc::clone(&captured);
         let drp_reg = Arc::clone(&dropped);
@@ -288,11 +294,89 @@ mod platform {
                 let _ = trace.stop();
             }
             Err(e) => {
-                warn!("ETW session requires Administrator privileges ({e:?}); running in passive/replay mode");
+                warn!("ETW session requires Administrator privileges ({e:?}); starting user-mode process telemetry fallback");
+                active.store(true, Ordering::Relaxed);
+                run_usermode_fallback(tx_fallback, shutdown, captured, dropped).await;
                 active.store(false, Ordering::Relaxed);
-                let _ = shutdown.changed().await;
             }
         }
         Ok(())
+    }
+
+    async fn run_usermode_fallback(
+        tx: mpsc::Sender<Event>,
+        shutdown: &mut watch::Receiver<bool>,
+        captured: Arc<AtomicU64>,
+        dropped: Arc<AtomicU64>,
+    ) {
+        use std::collections::HashMap;
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let mut sys = System::new();
+        let refresh_kind = ProcessRefreshKind::everything();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+        let mut known: HashMap<u32, (u64, String)> = sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| {
+                (
+                    pid.as_u32(),
+                    (p.start_time(), p.name().to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = interval.tick() => {
+                    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+                    let mut current = HashMap::new();
+                    for (pid, proc_) in sys.processes() {
+                        let pid_u = pid.as_u32();
+                        let start_s = proc_.start_time();
+                        let name = proc_.name().to_string_lossy().to_string();
+                        let is_new = match known.get(&pid_u) {
+                            Some((prev_start, _)) => *prev_start != start_s,
+                            None => true,
+                        };
+                        if is_new {
+                            let ppid = proc_.parent().map(|p| p.as_u32()).unwrap_or(0);
+                            let image = proc_.exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| name.clone());
+                            let cmdline = proc_.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
+                            let cmdline = if cmdline.is_empty() { image.clone() } else { cmdline };
+                            let ev = Event::new(
+                                Platform::Windows,
+                                ProcessKey::new(pid_u, start_s.saturating_mul(1000)),
+                                name.clone(),
+                                EventKind::ProcessStart {
+                                    ppid,
+                                    parent_start_time_ms: 0,
+                                    image,
+                                    cmdline,
+                                    user: String::new(),
+                                    sha256: None,
+                                },
+                            );
+                            emit(&tx, &captured, &dropped, ev);
+                        }
+                        current.insert(pid_u, (start_s, name));
+                    }
+                    for (old_pid, (old_start, old_name)) in &known {
+                        if !current.contains_key(old_pid) {
+                            let ev = Event::new(
+                                Platform::Windows,
+                                ProcessKey::new(*old_pid, old_start.saturating_mul(1000)),
+                                old_name.clone(),
+                                EventKind::ProcessExit { exit_code: 0 },
+                            );
+                            emit(&tx, &captured, &dropped, ev);
+                        }
+                    }
+                    known = current;
+                }
+            }
+        }
     }
 }

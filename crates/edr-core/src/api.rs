@@ -1,5 +1,5 @@
 use crate::detection::{Alert, DetectionEngine, Rule};
-use crate::event::SensorStats;
+use crate::event::{Sensor, SensorStats};
 use crate::process_tree::{ProcessNode, ProcessTree};
 use crate::response::{ResponseDispatcher, ResponseMode, ResponseRecord};
 use crate::storage::Storage;
@@ -19,6 +19,7 @@ pub struct AppState {
     pub tree: Arc<RwLock<ProcessTree>>,
     pub engine: Arc<Mutex<DetectionEngine>>,
     pub dispatcher: Arc<Mutex<ResponseDispatcher>>,
+    pub sensor: Arc<dyn Sensor>,
     pub sensor_stats: Arc<RwLock<SensorStats>>,
 }
 
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(dashboard_html))
         .route("/api/status", get(get_status))
         .route("/api/mode", post(set_mode))
+        .route("/api/reset", post(reset_all))
         .route("/api/alerts", get(get_alerts))
         .route("/api/responses", get(get_responses))
         .route("/api/responses/:id/approve", post(approve_response))
@@ -78,6 +80,18 @@ async fn set_mode(
     let mut dispatcher = state.dispatcher.lock().await;
     dispatcher.set_mode(req.mode);
     Json(serde_json::json!({ "ok": true, "mode": dispatcher.mode() }))
+}
+
+async fn reset_all(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
+    state
+        .storage
+        .clear_all()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.tree.write().await.clear();
+    state.sensor.reset_stats();
+    *state.sensor_stats.write().await = state.sensor.stats();
+    state.dispatcher.lock().await.reset_circuit_breaker();
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn get_alerts(State(state): State<AppState>) -> Result<Json<Vec<Alert>>, StatusCode> {

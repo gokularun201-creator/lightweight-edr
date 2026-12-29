@@ -12,3 +12,4 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ferrisetw = "1.2"
+sysinfo = "0.32"

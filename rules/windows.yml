@@ -123,3 +123,17 @@ rules:
       path_contains_any: ["\\users\\", "\\desktop\\", "\\documents\\"]
       threshold_count: 15
       threshold_window_secs: 5
+
+  - id: WIN-010
+    name: Registry Run Key Persistence via reg.exe
+    description: Detects reg.exe adding autostart entries to Windows Run or RunOnce keys.
+    mitre_id: T1547.001
+    mitre_tactic: Persistence
+    platform: windows
+    event_kind: process_start
+    severity: high
+    score: 80
+    action: alert_only
+    conditions:
+      process_names: ["reg.exe"]
+      cmdline_contains_any: ["\\currentversion\\run", "\\currentversion\\runonce"]
