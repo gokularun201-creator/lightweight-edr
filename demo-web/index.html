@@ -2685,5 +2685,283 @@
       lucide.createIcons();
     });
   </script>
+
+<!-- LIVE-EDR-BRIDGE-START -->
+<script>
+(function () {
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  let liveConnected = false;
+  let drawerOpen = false;
+  let lastAlertCount = -1;
+  let activeSubTab = 'alerts';
+  let procFilter = '';
+  let pollTimer = null;
+  let cache = { status: null, alerts: [], responses: [], processes: [] };
+
+  async function apiGet(path) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 2500);
+    try {
+      const r = await fetch(path, { signal: ctrl.signal, cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  async function apiPost(path, body) {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store'
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json().catch(() => ({ ok: true }));
+  }
+
+  function ensureUI() {
+    if (document.getElementById('live-edr-pill')) return;
+    const pill = document.createElement('button');
+    pill.id = 'live-edr-pill';
+    pill.type = 'button';
+    pill.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:9998;display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:9999px;background:#09090b;border:1px solid #10b981;color:#f4f4f5;font:600 12px/1 Inter,system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.55);cursor:pointer;';
+    pill.innerHTML = '<span id="live-edr-dot" style="width:8px;height:8px;border-radius:9999px;background:#10b981;display:inline-block;"></span><span id="live-edr-pill-text">Connecting...</span>';
+    pill.onclick = () => { drawerOpen = !drawerOpen; renderDrawer(); };
+    document.body.appendChild(pill);
+
+    const drawer = document.createElement('div');
+    drawer.id = 'live-edr-drawer';
+    drawer.style.cssText = 'position:fixed;left:16px;right:16px;bottom:64px;max-height:72vh;z-index:9997;display:none;flex-direction:column;border-radius:14px;background:#09090b;border:1px solid #27272a;color:#e4e4e7;font:12px/1.45 Inter,system-ui,sans-serif;box-shadow:0 20px 60px rgba(0,0,0,.75);overflow:hidden;';
+    drawer.innerHTML = [
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid #27272a;background:#111114;">',
+      '  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">',
+      '    <span style="width:8px;height:8px;border-radius:9999px;background:#10b981;display:inline-block;"></span>',
+      '    <strong style="font-size:13px;color:#fff;">Live Rust EDR Backend</strong>',
+      '    <span id="live-edr-meta" style="font-family:JetBrains Mono,monospace;font-size:11px;color:#a1a1aa;"></span>',
+      '  </div>',
+      '  <div style="display:flex;align-items:center;gap:8px;">',
+      '    <button id="live-edr-mode-btn" type="button" style="padding:6px 10px;border-radius:6px;border:1px solid #3f3f46;background:#18181b;color:#f4f4f5;font:600 11px Inter,sans-serif;cursor:pointer;">Mode: --</button>',
+      '    <button id="live-edr-reset-btn" type="button" style="padding:6px 10px;border-radius:6px;border:1px solid #7f1d1d;background:#450a0a;color:#fecaca;font:600 11px Inter,sans-serif;cursor:pointer;">Reset (0)</button>',
+      '    <button id="live-edr-close-btn" type="button" style="padding:6px 10px;border-radius:6px;border:1px solid #3f3f46;background:#18181b;color:#d4d4d8;font:600 11px Inter,sans-serif;cursor:pointer;">Close</button>',
+      '  </div>',
+      '</div>',
+      '<div id="live-edr-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;padding:10px 16px;border-bottom:1px solid #27272a;background:#0c0c0f;"></div>',
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 16px;border-bottom:1px solid #27272a;background:#111114;">',
+      '  <div style="display:flex;gap:6px;">',
+      '    <button data-live-tab="alerts" type="button" style="padding:5px 10px;border-radius:6px;border:1px solid #3f3f46;cursor:pointer;font:600 11px Inter,sans-serif;">Alerts</button>',
+      '    <button data-live-tab="responses" type="button" style="padding:5px 10px;border-radius:6px;border:1px solid #3f3f46;cursor:pointer;font:600 11px Inter,sans-serif;">Responses</button>',
+      '    <button data-live-tab="processes" type="button" style="padding:5px 10px;border-radius:6px;border:1px solid #3f3f46;cursor:pointer;font:600 11px Inter,sans-serif;">Processes</button>',
+      '  </div>',
+      '  <input id="live-edr-proc-filter" type="search" placeholder="Filter processes..." style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #3f3f46;background:#18181b;color:#f4f4f5;font:11px Inter,sans-serif;width:220px;" />',
+      '</div>',
+      '<div id="live-edr-body" style="padding:12px 16px;overflow:auto;flex:1;"></div>'
+    ].join('');
+    document.body.appendChild(drawer);
+
+    document.getElementById('live-edr-close-btn').onclick = () => { drawerOpen = false; renderDrawer(); };
+    document.getElementById('live-edr-reset-btn').onclick = async () => {
+      try {
+        await apiPost('/api/reset');
+        lastAlertCount = 0;
+        await refresh();
+      } catch (e) { console.error('Reset failed', e); }
+    };
+    document.getElementById('live-edr-mode-btn').onclick = async () => {
+      const next = cache.status && cache.status.mode === 'respond' ? 'monitor' : 'respond';
+      try {
+        await apiPost('/api/mode', { mode: next });
+        await refresh();
+      } catch (e) { console.error('Mode switch failed', e); }
+    };
+    document.getElementById('live-edr-proc-filter').addEventListener('input', (e) => {
+      procFilter = (e.target.value || '').toLowerCase();
+      renderDrawer();
+    });
+    drawer.querySelectorAll('[data-live-tab]').forEach((btn) => {
+      btn.onclick = () => { activeSubTab = btn.getAttribute('data-live-tab'); renderDrawer(); };
+    });
+  }
+
+  function renderDrawer() {
+    const drawer = document.getElementById('live-edr-drawer');
+    const pill = document.getElementById('live-edr-pill');
+    const pillText = document.getElementById('live-edr-pill-text');
+    const dot = document.getElementById('live-edr-dot');
+    if (!drawer || !pill) return;
+
+    const st = cache.status;
+    if (!liveConnected || !st) {
+      pill.style.borderColor = '#52525b';
+      dot.style.background = '#a1a1aa';
+      pillText.textContent = 'Demo Mode (no local API)';
+      drawer.style.display = 'none';
+      return;
+    }
+
+    const alertCnt = cache.alerts.length;
+    pill.style.borderColor = alertCnt > 0 ? '#ef4444' : '#10b981';
+    dot.style.background = alertCnt > 0 ? '#ef4444' : '#10b981';
+    pillText.textContent = 'LIVE · ' + st.platform.toUpperCase() + ' · ' + alertCnt + ' alert' + (alertCnt === 1 ? '' : 's') + ' · ' + st.sensor.events_captured + ' events';
+
+    drawer.style.display = drawerOpen ? 'flex' : 'none';
+    if (!drawerOpen) return;
+
+    document.getElementById('live-edr-meta').textContent =
+      (st.sensor && st.sensor.sensor_name ? st.sensor.sensor_name : st.platform) +
+      ' · ' + (st.sensor && st.sensor.active ? 'active' : 'inactive');
+    document.getElementById('live-edr-mode-btn').textContent = 'Mode: ' + String(st.mode || '').toUpperCase();
+
+    const kpis = [
+      ['Rules Loaded', st.rules_loaded],
+      ['Events Captured', st.sensor ? st.sensor.events_captured : 0],
+      ['Events Dropped', st.sensor ? st.sensor.events_dropped : 0],
+      ['Events Stored', st.events_stored],
+      ['Process Nodes', st.process_tree_nodes],
+      ['Live Alerts', cache.alerts.length],
+      ['Responses', cache.responses.length],
+      ['Circuit', st.circuit_tripped ? 'TRIPPED' : 'ARMED']
+    ];
+    document.getElementById('live-edr-kpis').innerHTML = kpis.map(([k, v]) =>
+      '<div style="padding:8px 10px;border-radius:8px;background:#18181b;border:1px solid #27272a;">' +
+      '<div style="font-size:10px;color:#a1a1aa;text-transform:uppercase;letter-spacing:.04em;">' + esc(k) + '</div>' +
+      '<div style="font:700 15px/1.2 JetBrains Mono,monospace;color:' + (k === 'Live Alerts' && Number(v) > 0 ? '#f87171' : '#f4f4f5') + ';margin-top:3px;">' + esc(v) + '</div>' +
+      '</div>'
+    ).join('');
+
+    drawer.querySelectorAll('[data-live-tab]').forEach((btn) => {
+      const t = btn.getAttribute('data-live-tab');
+      const active = t === activeSubTab;
+      btn.style.background = active ? '#10b981' : '#18181b';
+      btn.style.color = active ? '#042f2e' : '#e4e4e7';
+      btn.style.borderColor = active ? '#10b981' : '#3f3f46';
+      if (t === 'alerts') btn.textContent = 'Alerts (' + cache.alerts.length + ')';
+      if (t === 'responses') btn.textContent = 'Responses (' + cache.responses.length + ')';
+      if (t === 'processes') btn.textContent = 'Processes (' + cache.processes.length + ')';
+    });
+
+    const pFilterEl = document.getElementById('live-edr-proc-filter');
+    pFilterEl.style.display = activeSubTab === 'processes' ? 'block' : 'none';
+
+    const body = document.getElementById('live-edr-body');
+    if (activeSubTab === 'alerts') {
+      if (!cache.alerts.length) {
+        body.innerHTML = '<div style="padding:20px;text-align:center;color:#71717a;">No live alerts yet. Launch an attack to verify real-time detection.</div>';
+        return;
+      }
+      body.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
+        '<thead><tr style="text-align:left;color:#a1a1aa;border-bottom:1px solid #27272a;">' +
+        '<th style="padding:6px;">Time</th><th style="padding:6px;">Rule</th><th style="padding:6px;">MITRE</th><th style="padding:6px;">Sev</th><th style="padding:6px;">PID</th><th style="padding:6px;">Process</th><th style="padding:6px;">Summary</th>' +
+        '</tr></thead><tbody>' +
+        cache.alerts.map((a) =>
+          '<tr style="border-bottom:1px solid #18181b;vertical-align:top;">' +
+          '<td style="padding:6px;white-space:nowrap;font-family:JetBrains Mono,monospace;color:#a1a1aa;">' + esc((a.timestamp || '').replace('T', ' ').slice(0, 19)) + '</td>' +
+          '<td style="padding:6px;font-weight:600;color:#fff;">' + esc(a.rule_id) + '<br><span style="font-weight:400;color:#a1a1aa;">' + esc(a.rule_name) + '</span></td>' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;color:#38bdf8;">' + esc(a.mitre_id) + '</td>' +
+          '<td style="padding:6px;color:#f87171;font-weight:700;text-transform:uppercase;">' + esc(a.severity) + ' (' + esc(a.score) + ')</td>' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;">' + esc(a.pid) + '</td>' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;">' + esc(a.process_name) + '</td>' +
+          '<td style="padding:6px;word-break:break-all;color:#d4d4d8;font-family:JetBrains Mono,monospace;font-size:11px;">' + esc(a.summary) + '</td>' +
+          '</tr>'
+        ).join('') + '</tbody></table>';
+    } else if (activeSubTab === 'responses') {
+      if (!cache.responses.length) {
+        body.innerHTML = '<div style="padding:20px;text-align:center;color:#71717a;">No response actions recorded yet.</div>';
+        return;
+      }
+      body.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
+        '<thead><tr style="text-align:left;color:#a1a1aa;border-bottom:1px solid #27272a;">' +
+        '<th style="padding:6px;">Action</th><th style="padding:6px;">Status</th><th style="padding:6px;">PID</th><th style="padding:6px;">Process</th><th style="padding:6px;">Details</th><th style="padding:6px;">SHA-256</th><th style="padding:6px;">Controls</th>' +
+        '</tr></thead><tbody>' +
+        cache.responses.map((r) => {
+          const sha = r.evidence && r.evidence.binary_sha256 ? r.evidence.binary_sha256.slice(0, 16) + '...' : '-';
+          const ctrl = r.status === 'pending_approval'
+            ? '<button data-approve="' + esc(r.id) + '" style="padding:4px 8px;border-radius:5px;border:1px solid #10b981;background:#064e3b;color:#a7f3d0;cursor:pointer;font-size:11px;">Approve</button>'
+            : '<button data-undo="' + esc(r.id) + '" style="padding:4px 8px;border-radius:5px;border:1px solid #3f3f46;background:#18181b;color:#d4d4d8;cursor:pointer;font-size:11px;">Undo</button>';
+          return '<tr style="border-bottom:1px solid #18181b;">' +
+            '<td style="padding:6px;font-weight:600;">' + esc(r.action) + '</td>' +
+            '<td style="padding:6px;font-family:JetBrains Mono,monospace;color:#fbbf24;">' + esc(r.status) + '</td>' +
+            '<td style="padding:6px;font-family:JetBrains Mono,monospace;">' + esc(r.pid) + '</td>' +
+            '<td style="padding:6px;font-family:JetBrains Mono,monospace;">' + esc(r.process_name) + '</td>' +
+            '<td style="padding:6px;color:#d4d4d8;">' + esc(r.details) + '</td>' +
+            '<td style="padding:6px;font-family:JetBrains Mono,monospace;color:#a1a1aa;">' + esc(sha) + '</td>' +
+            '<td style="padding:6px;">' + ctrl + '</td>' +
+            '</tr>';
+        }).join('') + '</tbody></table>';
+      body.querySelectorAll('[data-approve]').forEach((b) => {
+        b.onclick = async () => { await apiPost('/api/responses/' + encodeURIComponent(b.getAttribute('data-approve')) + '/approve'); await refresh(); };
+      });
+      body.querySelectorAll('[data-undo]').forEach((b) => {
+        b.onclick = async () => { await apiPost('/api/responses/' + encodeURIComponent(b.getAttribute('data-undo')) + '/undo'); await refresh(); };
+      });
+    } else {
+      const list = cache.processes.filter((p) => {
+        if (!procFilter) return true;
+        return JSON.stringify(p).toLowerCase().includes(procFilter);
+      });
+      if (!list.length) {
+        body.innerHTML = '<div style="padding:20px;text-align:center;color:#71717a;">No matching processes captured yet.</div>';
+        return;
+      }
+      body.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:11.5px;">' +
+        '<thead><tr style="text-align:left;color:#a1a1aa;border-bottom:1px solid #27272a;">' +
+        '<th style="padding:6px;">PID</th><th style="padding:6px;">PPID</th><th style="padding:6px;">Name</th><th style="padding:6px;">Command Line</th>' +
+        '</tr></thead><tbody>' +
+        list.map((p) =>
+          '<tr style="border-bottom:1px solid #18181b;">' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;">' + esc(p.pid) + '</td>' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;color:#a1a1aa;">' + esc(p.ppid) + '</td>' +
+          '<td style="padding:6px;font-weight:600;color:#f4f4f5;">' + esc(p.name || p.comm || p.process_name || '') + '</td>' +
+          '<td style="padding:6px;font-family:JetBrains Mono,monospace;color:#a1a1aa;word-break:break-all;">' + esc(p.cmdline || p.exe || p.exe_path || '') + '</td>' +
+          '</tr>'
+        ).join('') + '</tbody></table>';
+    }
+  }
+
+  async function refresh() {
+    try {
+      const [status, alerts, responses, processes] = await Promise.all([
+        apiGet('/api/status'),
+        apiGet('/api/alerts'),
+        apiGet('/api/responses'),
+        apiGet('/api/processes')
+      ]);
+      const firstConnect = !liveConnected;
+      liveConnected = true;
+      cache = {
+        status,
+        alerts: Array.isArray(alerts) ? alerts : [],
+        responses: Array.isArray(responses) ? responses : [],
+        processes: Array.isArray(processes) ? processes : []
+      };
+      if (firstConnect && typeof window.switchPlatform === 'function' && status.platform) {
+        try { window.switchPlatform(status.platform, true); } catch (_) {}
+        drawerOpen = true;
+      }
+      if (lastAlertCount !== -1 && cache.alerts.length > lastAlertCount) {
+        drawerOpen = true;
+        activeSubTab = 'alerts';
+      }
+      lastAlertCount = cache.alerts.length;
+      renderDrawer();
+    } catch (_) {
+      if (!liveConnected) {
+        renderDrawer();
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      }
+    }
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    ensureUI();
+    refresh();
+    pollTimer = setInterval(refresh, 2000);
+  });
+})();
+</script>
+<!-- LIVE-EDR-BRIDGE-END -->
 </body>
 </html>
